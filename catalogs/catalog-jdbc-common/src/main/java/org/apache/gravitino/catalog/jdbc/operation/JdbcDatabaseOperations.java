@@ -22,6 +22,7 @@ package org.apache.gravitino.catalog.jdbc.operation;
 import com.google.common.collect.ImmutableMap;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -38,6 +39,7 @@ import org.apache.gravitino.catalog.jdbc.JdbcSchema;
 import org.apache.gravitino.catalog.jdbc.converter.JdbcExceptionConverter;
 import org.apache.gravitino.catalog.jdbc.utils.JdbcConnectorUtils;
 import org.apache.gravitino.exceptions.NoSuchSchemaException;
+import org.apache.gravitino.exceptions.NonEmptySchemaException;
 import org.apache.gravitino.exceptions.SchemaAlreadyExistsException;
 import org.apache.gravitino.meta.AuditInfo;
 import org.slf4j.Logger;
@@ -113,21 +115,25 @@ public abstract class JdbcDatabaseOperations implements DatabaseOperation {
 
   @Override
   public boolean exist(String databaseName) {
-    try (final Connection connection = this.dataSource.getConnection()) {
-      String query = generateDatabaseExistSql(databaseName);
-      try (Statement statement = connection.createStatement()) {
-        try (ResultSet resultSet = statement.executeQuery(query)) {
-          return resultSet.next();
-        }
+    try (final Connection connection = this.dataSource.getConnection();
+        PreparedStatement statement = connection.prepareStatement(generateDatabaseExistSql())) {
+      statement.setString(1, databaseName);
+      try (ResultSet resultSet = statement.executeQuery()) {
+        return resultSet.next();
       }
     } catch (SQLException sqlException) {
       throw this.exceptionMapper.toGravitinoException(sqlException);
     }
   }
 
-  protected String generateDatabaseExistSql(String databaseName) {
-    return String.format(
-        "SELECT * FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '%s'", databaseName);
+  /**
+   * Returns the query that checks whether a database exists. The query takes the database name as
+   * its only bind parameter. The default implementation is based on MySQL syntax.
+   *
+   * @return the parameterized database existence query.
+   */
+  protected String generateDatabaseExistSql() {
+    return "SELECT * FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?";
   }
 
   protected void dropDatabase(String databaseName, boolean cascade) {
@@ -170,6 +176,7 @@ public abstract class JdbcDatabaseOperations implements DatabaseOperation {
    * @param databaseName The name of the database.
    * @param cascade cascade If set to true, drops all the tables in the schema as well.
    * @return the SQL statement to drop a database with the given name.
+   * @throws NonEmptySchemaException if the database contains tables and cascade is false
    */
   protected String generateDropDatabaseSql(String databaseName, boolean cascade) {
     final String dropDatabaseSql = String.format("DROP DATABASE `%s`", databaseName);
@@ -183,10 +190,8 @@ public abstract class JdbcDatabaseOperations implements DatabaseOperation {
         // Execute the query and check if there exists any tables in the database
         try (ResultSet resultSet = statement.executeQuery(query)) {
           if (resultSet.next()) {
-            throw new IllegalStateException(
-                String.format(
-                    "Database %s is not empty, the value of cascade should be true.",
-                    databaseName));
+            throw new NonEmptySchemaException(
+                "Database %s is not empty, the value of cascade should be true.", databaseName);
           }
         }
       }

@@ -20,6 +20,7 @@ package org.apache.gravitino.authorization;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -50,6 +51,80 @@ import org.apache.gravitino.utils.PrincipalUtils;
 import org.junit.jupiter.api.Test;
 
 public class TestAuthorizationRequestContext {
+
+  /** Tests policy-existence lookup reuse across concurrent workers of one request. */
+  @Test
+  public void testEnabledAccessPolicyCheckRunsOncePerMetalake() throws Exception {
+    AuthorizationRequestContext context = new AuthorizationRequestContext();
+    AtomicInteger reads = new AtomicInteger();
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    CountDownLatch secondStarted = new CountDownLatch(1);
+    ExecutorService workers = Executors.newFixedThreadPool(2);
+    try {
+      Callable<Boolean> lookup =
+          () ->
+              context.hasEnabledAccessPolicies(
+                  "metalake",
+                  () -> {
+                    reads.incrementAndGet();
+                    entered.countDown();
+                    try {
+                      assertTrue(release.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                      Thread.currentThread().interrupt();
+                      throw new IllegalStateException(e);
+                    }
+                    return false;
+                  });
+      Future<Boolean> first = workers.submit(lookup);
+      assertTrue(entered.await(5, TimeUnit.SECONDS));
+      Future<Boolean> second =
+          workers.submit(
+              () -> {
+                secondStarted.countDown();
+                return lookup.call();
+              });
+      assertTrue(secondStarted.await(5, TimeUnit.SECONDS));
+      // A concurrent check must wait for the in-flight lookup instead of running another query.
+      assertThrows(TimeoutException.class, () -> second.get(200, TimeUnit.MILLISECONDS));
+      release.countDown();
+      assertFalse(first.get(5, TimeUnit.SECONDS));
+      assertFalse(second.get(5, TimeUnit.SECONDS));
+      assertFalse(context.hasEnabledAccessPolicies("metalake", () -> true));
+      assertEquals(1, reads.get());
+      assertTrue(context.hasEnabledAccessPolicies("another", () -> true));
+      assertTrue(
+          new AuthorizationRequestContext().hasEnabledAccessPolicies("metalake", () -> true));
+    } finally {
+      release.countDown();
+      workers.shutdownNow();
+      assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  /** Tests that lookup failures are retained only for the current request. */
+  @Test
+  public void testEnabledAccessPolicyCheckRetainsFailure() {
+    AuthorizationRequestContext context = new AuthorizationRequestContext();
+    RuntimeException failure = new IllegalStateException("policy listing failed");
+    assertSame(
+        failure,
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                context.hasEnabledAccessPolicies(
+                    "metalake",
+                    () -> {
+                      throw failure;
+                    })));
+    assertSame(
+        failure,
+        assertThrows(
+            IllegalStateException.class,
+            () -> context.hasEnabledAccessPolicies("metalake", () -> true)));
+    assertTrue(new AuthorizationRequestContext().hasEnabledAccessPolicies("metalake", () -> true));
+  }
 
   @Test
   public void testLoadRoleRunsOnceEvenWhenInvokedConcurrently() throws Exception {
@@ -546,5 +621,75 @@ public class TestAuthorizationRequestContext {
     assertThrows(UnsupportedOperationException.class, () -> context.getBoundRoleIds().add(4L));
     assertThrows(NullPointerException.class, () -> context.setBoundRoleIds(null));
     assertEquals(7L, context.getRolePolicyGeneration());
+  }
+
+  /** Successful auth-subject prefetch is reused without executing another loader. */
+  @Test
+  public void testAuthSubjectPrefetchCachesUser() {
+    AuthorizationRequestContext context = new AuthorizationRequestContext();
+    Optional<UserUpdatedAt> user = Optional.of(new UserUpdatedAt(1L, 2L));
+    AtomicInteger queries = new AtomicInteger();
+    assertSame(
+        user,
+        context.computeAuthSubjectPrefetchIfAbsent(
+            () -> {
+              queries.incrementAndGet();
+              return user;
+            }));
+    assertSame(
+        user,
+        context.computeAuthSubjectPrefetchIfAbsent(
+            () -> {
+              throw new AssertionError("Successful prefetch must not be repeated");
+            }));
+    assertEquals(1, queries.get());
+  }
+
+  /** A missing user is a completed prefetch result, not a reason to repeat the query. */
+  @Test
+  public void testAuthSubjectPrefetchCachesMissingUser() {
+    AuthorizationRequestContext context = new AuthorizationRequestContext();
+    AtomicInteger queries = new AtomicInteger();
+    for (int i = 0; i < 2; i++) {
+      assertEquals(
+          Optional.empty(),
+          context.computeAuthSubjectPrefetchIfAbsent(
+              () -> {
+                queries.incrementAndGet();
+                return Optional.empty();
+              }));
+    }
+    assertEquals(1, queries.get());
+  }
+
+  /** Failed prefetch stays failed in this request, while a fresh request can recover. */
+  @Test
+  public void testAuthSubjectPrefetchFailureIsRequestScoped() {
+    AuthorizationRequestContext context = new AuthorizationRequestContext();
+    RuntimeException failure = new RuntimeException("database unavailable");
+    AtomicInteger queries = new AtomicInteger();
+    for (int i = 0; i < 2; i++) {
+      assertSame(
+          failure,
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  context.computeAuthSubjectPrefetchIfAbsent(
+                      () -> {
+                        queries.incrementAndGet();
+                        throw failure;
+                      })));
+    }
+    assertEquals(1, queries.get());
+    AuthorizationRequestContext nextRequest = new AuthorizationRequestContext();
+    Optional<UserUpdatedAt> recovered = Optional.of(new UserUpdatedAt(1L, 2L));
+    assertSame(
+        recovered,
+        nextRequest.computeAuthSubjectPrefetchIfAbsent(
+            () -> {
+              queries.incrementAndGet();
+              return recovered;
+            }));
+    assertEquals(2, queries.get());
   }
 }

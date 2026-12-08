@@ -36,6 +36,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.ConcurrentModificationException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -77,12 +78,14 @@ import org.apache.gravitino.storage.relational.mapper.CatalogMetaMapper;
 import org.apache.gravitino.storage.relational.mapper.GroupMetaMapper;
 import org.apache.gravitino.storage.relational.mapper.MetalakeMetaMapper;
 import org.apache.gravitino.storage.relational.mapper.RoleMetaMapper;
+import org.apache.gravitino.storage.relational.mapper.SecurableObjectMapper;
 import org.apache.gravitino.storage.relational.mapper.TagMetaMapper;
 import org.apache.gravitino.storage.relational.mapper.UserMetaMapper;
 import org.apache.gravitino.storage.relational.po.CatalogPO;
 import org.apache.gravitino.storage.relational.po.GroupPO;
 import org.apache.gravitino.storage.relational.po.MetalakePO;
 import org.apache.gravitino.storage.relational.po.RolePO;
+import org.apache.gravitino.storage.relational.po.SecurableObjectPO;
 import org.apache.gravitino.storage.relational.po.TagPO;
 import org.apache.gravitino.storage.relational.po.UserPO;
 import org.apache.gravitino.storage.relational.session.SqlSessionFactoryHelper;
@@ -99,6 +102,70 @@ import org.mockito.Mockito;
 class TestRoleMetaService extends TestJDBCBackend {
 
   private static final String METALAKE_NAME = "metalake_for_role_test";
+
+  /** Verifies a stale role rolls back the complete batch and a fresh batch removes both grants. */
+  @TestTemplate
+  public void testResourcePrivilegeBatchRollsBackOnStaleRole() throws Exception {
+    createAndInsertMakeLake(METALAKE_NAME);
+    CatalogEntity catalog = createAndInsertCatalog(METALAKE_NAME, "batch_privilege_catalog");
+    RoleMetaService service = RoleMetaService.getInstance();
+    for (String name : List.of("batch_role_one", "batch_role_two")) {
+      service.insertRole(
+          createRoleEntity(
+              RandomIdGenerator.INSTANCE.nextId(),
+              AuthorizationUtils.ofRoleNamespace(METALAKE_NAME),
+              name,
+              AUDIT_INFO,
+              catalog.name()),
+          false);
+    }
+    NameIdentifier resource = catalog.nameIdentifier();
+    Entity.EntityType type = Entity.EntityType.CATALOG;
+    var identity = EntityIdService.getEntityIds(resource, type);
+    List<RolePO> snapshots =
+        SessionUtils.getWithoutCommitFresh(
+            RoleMetaMapper.class,
+            mapper -> mapper.listRolesWithResourcePrivileges(identity.entityId(), "CATALOG"));
+    assertEquals(2, snapshots.size());
+    List<SecurableObjectPO> removed = new ArrayList<>();
+    snapshots.forEach(role -> removed.addAll(role.requireSecurableObjectPOs()));
+    RolePO one = snapshots.get(0);
+    RolePO two = snapshots.get(1);
+    service.writeResourcePrivilegeBatch(
+        resource, type, identity, List.of(two), List.of(), List.of());
+    Assertions.assertThrows(
+        ConcurrentModificationException.class,
+        () ->
+            service.writeResourcePrivilegeBatch(
+                resource, type, identity, snapshots, removed, List.of()));
+    assertEquals(one.getCurrentVersion(), getRolePO(one.getRoleName()).getCurrentVersion());
+    assertEquals(2, service.listRolesWithResourcePrivileges(resource, type).size());
+
+    service.writeResourcePrivilegeBatch(
+        resource,
+        type,
+        identity,
+        List.of(getRolePO(one.getRoleName()), getRolePO(two.getRoleName())),
+        removed,
+        List.of());
+    assertTrue(service.listRolesWithResourcePrivileges(resource, type).isEmpty());
+    assertTrue(
+        service
+            .updateResourcePrivileges(
+                resource,
+                type,
+                Map.of(
+                    one.getRoleName(),
+                    role ->
+                        createRoleEntity(
+                            role.id(), role.namespace(), role.name(), AUDIT_INFO, catalog.name()),
+                    two.getRoleName(),
+                    role ->
+                        createRoleEntity(
+                            role.id(), role.namespace(), role.name(), AUDIT_INFO, catalog.name())))
+            .isEmpty());
+    assertEquals(2, service.listRolesWithResourcePrivileges(resource, type).size());
+  }
 
   /** Verifies privilege replacement locks its endpoint before deleting the old relation. */
   @TestTemplate
@@ -188,7 +255,11 @@ class TestRoleMetaService extends TestJDBCBackend {
     // The failed grant must roll back the role CAS and properties. Deletion must still remove
     // the old relation, and no replacement relation may survive for the deleted endpoint.
     assertEquals(beforeUpdate, getRolePO(role.name()));
-    assertTrue(RoleMetaService.listSecurableObjectsByRoleId(role.id()).isEmpty());
+    assertTrue(
+        SessionUtils.getWithoutCommit(
+                SecurableObjectMapper.class,
+                mapper -> mapper.listSecurableObjectsByRoleId(role.id()))
+            .isEmpty());
     assertTrue(service.getRoleByIdentifier(role.nameIdentifier()).securableObjects().isEmpty());
     Assertions.assertThrows(
         NoSuchEntityException.class,
@@ -927,6 +998,31 @@ class TestRoleMetaService extends TestJDBCBackend {
     assertEquals(Lists.newArrayList(role1, role2), roleEntities);
   }
 
+  /** Reading roles for existing dotted names does not invoke strict write-name conversion. */
+  @TestTemplate
+  void testListRolesForLegacyDottedNames() throws IOException {
+    createAndInsertMakeLake(METALAKE_NAME);
+    TagEntity tag = createAndInsertTagEntity("legacy.tag", "", METALAKE_NAME);
+    PolicyEntity policy =
+        createPolicy(
+            RandomIdGenerator.INSTANCE.nextId(),
+            NamespaceUtil.ofPolicy(METALAKE_NAME),
+            "legacy.policy",
+            AUDIT_INFO);
+    backend.insert(policy, false);
+    for (boolean allFields : new boolean[] {false, true}) {
+      assertTrue(
+          RoleMetaService.getInstance()
+              .listRolesByMetadataObject(tag.nameIdentifier(), Entity.EntityType.TAG, allFields)
+              .isEmpty());
+      assertTrue(
+          RoleMetaService.getInstance()
+              .listRolesByMetadataObject(
+                  policy.nameIdentifier(), Entity.EntityType.POLICY, allFields)
+              .isEmpty());
+    }
+  }
+
   @TestTemplate
   void testDeleteMetalake() throws IOException {
     BaseMetalake metalake = createAndInsertMakeLake(METALAKE_NAME);
@@ -1624,14 +1720,15 @@ class TestRoleMetaService extends TestJDBCBackend {
     // hard delete after soft delete
     deletedCount =
         roleMetaService.deleteRoleMetasByLegacyTimeline(Instant.now().toEpochMilli() + 1000, 1);
-    assertEquals(3, deletedCount); // delete 1 role + 1 userRoleRel + 1 groupRoleRel
+    // delete 1 role + 1 userRoleRel + 1 groupRoleRel + 1 securableObject
+    assertEquals(4, deletedCount);
     assertEquals(1, countRoles(metalake.id())); // 2 - 1
     assertEquals(1, countUserRoleRels()); // 2 - 1
     assertEquals(1, countGroupRoleRels()); // 2 - 1
 
     deletedCount =
         roleMetaService.deleteRoleMetasByLegacyTimeline(Instant.now().toEpochMilli() + 1000, 1);
-    assertEquals(3, deletedCount);
+    assertEquals(4, deletedCount);
     assertEquals(0, countRoles(metalake.id()));
     assertEquals(0, countUserRoleRels());
     assertEquals(0, countGroupRoleRels());

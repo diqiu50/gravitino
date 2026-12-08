@@ -26,6 +26,7 @@ import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -34,15 +35,16 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.json.JsonMapper;
 import java.io.IOException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import javax.servlet.http.HttpServletRequest;
@@ -58,6 +60,7 @@ import org.apache.gravitino.NameIdentifier;
 import org.apache.gravitino.Namespace;
 import org.apache.gravitino.authorization.GravitinoAuthorizer;
 import org.apache.gravitino.authorization.Privilege;
+import org.apache.gravitino.catalog.EntityCombinedTable;
 import org.apache.gravitino.catalog.SemanticModelDispatcher;
 import org.apache.gravitino.catalog.TableDispatcher;
 import org.apache.gravitino.catalog.ViewDispatcher;
@@ -69,21 +72,34 @@ import org.apache.gravitino.dto.responses.EntityListResponse;
 import org.apache.gravitino.dto.responses.ErrorConstants;
 import org.apache.gravitino.dto.responses.ErrorResponse;
 import org.apache.gravitino.dto.responses.SemanticModelResponse;
+import org.apache.gravitino.dto.responses.SemanticModelRevisionListResponse;
 import org.apache.gravitino.dto.semantic.DatasetDTO;
 import org.apache.gravitino.dto.semantic.SemanticModelDefinitionDTO;
 import org.apache.gravitino.exceptions.ConnectionFailedException;
 import org.apache.gravitino.exceptions.ForbiddenException;
+import org.apache.gravitino.exceptions.IllegalMetadataObjectException;
 import org.apache.gravitino.exceptions.IllegalSemanticModelException;
 import org.apache.gravitino.exceptions.MetalakeNotInUseException;
 import org.apache.gravitino.exceptions.NoSuchSchemaException;
 import org.apache.gravitino.exceptions.NoSuchSemanticModelException;
+import org.apache.gravitino.exceptions.NoSuchSemanticModelRevisionException;
 import org.apache.gravitino.exceptions.NoSuchTableException;
 import org.apache.gravitino.exceptions.NoSuchViewException;
 import org.apache.gravitino.exceptions.OptimisticLockException;
 import org.apache.gravitino.exceptions.SemanticModelAlreadyExistsException;
 import org.apache.gravitino.json.JsonUtils;
+import org.apache.gravitino.listener.EventBus;
+import org.apache.gravitino.listener.SemanticModelEventDispatcher;
+import org.apache.gravitino.listener.api.event.BaseEvent;
+import org.apache.gravitino.listener.api.event.semantic.ExportSemanticModelEvent;
+import org.apache.gravitino.listener.api.event.semantic.ExportSemanticModelFailureEvent;
+import org.apache.gravitino.listener.api.event.semantic.ExportSemanticModelPreEvent;
+import org.apache.gravitino.listener.api.event.semantic.ImportSemanticModelEvent;
+import org.apache.gravitino.listener.api.event.semantic.ImportSemanticModelFailureEvent;
+import org.apache.gravitino.listener.api.event.semantic.ImportSemanticModelPreEvent;
 import org.apache.gravitino.meta.AuditInfo;
 import org.apache.gravitino.meta.SemanticModelEntity;
+import org.apache.gravitino.meta.TableEntity;
 import org.apache.gravitino.rel.Column;
 import org.apache.gravitino.rel.Table;
 import org.apache.gravitino.rest.RESTUtils;
@@ -101,9 +117,14 @@ import org.apache.gravitino.semantic.OssieFormat;
 import org.apache.gravitino.semantic.SemanticModel;
 import org.apache.gravitino.semantic.SemanticModelChange;
 import org.apache.gravitino.semantic.SemanticModelDefinition;
+import org.apache.gravitino.semantic.SemanticModelRevision;
+import org.apache.gravitino.semantic.SemanticModelRevisionSelector;
+import org.apache.gravitino.semantic.SemanticModelSource;
+import org.apache.gravitino.semantic.SemanticModelSourceUpdate;
 import org.apache.gravitino.server.authorization.MetadataAuthzHelper;
 import org.apache.gravitino.server.authorization.PassThroughAuthorizer;
 import org.apache.gravitino.server.authorization.expression.AuthorizationExpressionConstants;
+import org.apache.gravitino.server.web.ObjectMapperProvider;
 import org.apache.gravitino.utils.NameIdentifierUtil;
 import org.apache.gravitino.utils.NamespaceUtil;
 import org.glassfish.jersey.internal.inject.AbstractBinder;
@@ -124,7 +145,18 @@ import org.mockito.MockedStatic;
 public class TestSemanticModelOperations extends BaseOperationsTest {
 
   private static final String VND_V1_JSON = "application/vnd.gravitino.v1+json";
-  private static final JsonMapper JSON_MAPPER = JsonMapper.builder().build();
+  private static final OssieDocument EXPORTED_YAML =
+      OssieDocument.yaml(
+          """
+          version: 0.2.0.dev0
+          name: sales
+          datasets: []
+          """);
+  private static final OssieDocument EXPORTED_JSON =
+      OssieDocument.json(
+          """
+          {"version":"0.2.0.dev0","name":"sales","datasets":[]}
+          """);
 
   private static class MockServletRequestFactory extends ServletRequestFactoryBase {
     @Override
@@ -134,8 +166,10 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
   }
 
   private final SemanticModelDispatcher dispatcher = mock(SemanticModelDispatcher.class);
+  private final EventBus eventBus = mock(EventBus.class);
   private final TableDispatcher tables = mock(TableDispatcher.class);
   private final ViewDispatcher views = mock(ViewDispatcher.class);
+  private boolean tablesSupported = true;
   private boolean viewsSupported = true;
   private GravitinoAuthorizer sourceAuthorizer = new PassThroughAuthorizer();
   private final String metalake = "semantic_model_metalake";
@@ -159,9 +193,19 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
         new AbstractBinder() {
           @Override
           protected void configure() {
-            bind(dispatcher).to(SemanticModelDispatcher.class).ranked(2);
+            bind(new SemanticModelEventDispatcher(eventBus, dispatcher))
+                .to(SemanticModelDispatcher.class)
+                .ranked(2);
             bind(new SemanticModelSourceValidator(
-                    tables, views, () -> sourceAuthorizer, ident -> viewsSupported))
+                    tables,
+                    views,
+                    () -> sourceAuthorizer,
+                    ident -> {
+                      EnumSet<EntityType> types = EnumSet.noneOf(EntityType.class);
+                      if (tablesSupported) types.add(EntityType.TABLE);
+                      if (viewsSupported) types.add(EntityType.VIEW);
+                      return types;
+                    }))
                 .to(SemanticModelSourceValidator.class);
             bindFactory(MockServletRequestFactory.class).to(HttpServletRequest.class);
           }
@@ -171,15 +215,17 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
 
   @BeforeEach
   void resetDispatcher() {
-    reset(dispatcher, tables, views);
+    reset(dispatcher, tables, views, eventBus);
+    tablesSupported = true;
     viewsSupported = true;
     sourceAuthorizer = new PassThroughAuthorizer();
-    Table table = mock(Table.class);
-    Column column = mock(Column.class);
-    when(column.name()).thenReturn("order_id");
-    when(table.columns()).thenReturn(new Column[] {column});
+    Table table = registeredTable();
     when(tables.loadTable(any())).thenReturn(table);
-    doCallRealMethod().when(dispatcher).exportOssieDocument(any(), any());
+    when(dispatcher.loadSemanticModel(any())).thenReturn(semanticModel("sales", null));
+    when(dispatcher.loadSemanticModelRevision(
+            any(), eq(SemanticModelRevisionSelector.LATEST), any()))
+        .thenReturn(semanticModel("sales", null));
+    doCallRealMethod().when(dispatcher).importOssieDocument(any(), any(), any());
   }
 
   @Test
@@ -216,7 +262,11 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
     SemanticModelOperations operations =
         new SemanticModelOperations(
             dispatcher,
-            new SemanticModelSourceValidator(tables, views, () -> sourceAuthorizer, ident -> true));
+            new SemanticModelSourceValidator(
+                tables,
+                views,
+                () -> sourceAuthorizer,
+                ident -> EnumSet.of(EntityType.TABLE, EntityType.VIEW)));
     FieldUtils.writeField(operations, "httpRequest", mock(HttpServletRequest.class), true);
     try (MockedStatic<MetadataAuthzHelper> helper = mockStatic(MetadataAuthzHelper.class)) {
       helper
@@ -244,7 +294,7 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"missing", "denied", "connection", "column"})
+  @ValueSource(strings = {"missing", "denied", "connection"})
   void testOssieImportValidatesSourcesBeforePersistence(String failure) {
     String yaml =
         "version: 0.2.0.dev0\nname: sales\ndatasets:\n"
@@ -272,12 +322,6 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
         type = ConnectionFailedException.class;
         message = "offline";
         break;
-      case "column":
-        Table table = mock(Table.class);
-        when(table.columns()).thenReturn(new Column[0]);
-        when(tables.loadTable(any())).thenReturn(table);
-        message = "order_id";
-        break;
       default:
         throw new AssertionError(failure);
     }
@@ -287,7 +331,8 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
         code,
         type.getSimpleName(),
         message);
-    verifyNoInteractions(dispatcher, views);
+    verifyNoModelWrites();
+    verifyNoInteractions(views);
     if (failure.equals("denied")) {
       verifyNoInteractions(tables);
     }
@@ -359,7 +404,8 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
             eq(ident),
             eq("Sales definitions"),
             any(SemanticModelDefinition.class),
-            eq(Map.of("domain", "sales"))))
+            eq(Map.of("domain", "sales")),
+            any()))
         .thenReturn(semanticModel);
 
     Response response = post(semanticModelPath(), request);
@@ -372,13 +418,20 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
 
     ArgumentCaptor<SemanticModelDefinition> definitionCaptor =
         ArgumentCaptor.forClass(SemanticModelDefinition.class);
+    ArgumentCaptor<SemanticModelSourceUpdate> sourceCaptor =
+        ArgumentCaptor.forClass(SemanticModelSourceUpdate.class);
     verify(dispatcher)
         .createSemanticModel(
             eq(ident),
             eq("Sales definitions"),
             definitionCaptor.capture(),
-            eq(Map.of("domain", "sales")));
+            eq(Map.of("domain", "sales")),
+            sourceCaptor.capture());
     Assertions.assertEquals(definition, definitionCaptor.getValue());
+    Assertions.assertEquals(
+        SemanticModelSourceUpdate.replace(
+            List.of(new SemanticModelSource("orders", EntityType.TABLE, 101L))),
+        sourceCaptor.getValue());
     Assertions.assertEquals(
         "TRINO", definitionCaptor.getValue().metrics()[0].expression().dialects()[0].dialect());
     Assertions.assertEquals(DataType.DECIMAL, definitionCaptor.getValue().metrics()[0].datatype());
@@ -398,7 +451,11 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
             null);
     SemanticModel semanticModel = semanticModel("sales", "Sales definitions");
     when(dispatcher.createSemanticModel(
-            eq(ident), eq("Sales definitions"), any(SemanticModelDefinition.class), eq(Map.of())))
+            eq(ident),
+            eq("Sales definitions"),
+            any(SemanticModelDefinition.class),
+            eq(Map.of()),
+            any()))
         .thenReturn(semanticModel);
 
     Response response = post(semanticModelPath(), request);
@@ -406,7 +463,11 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
     Assertions.assertEquals(Response.Status.OK.getStatusCode(), response.getStatus());
     verify(dispatcher)
         .createSemanticModel(
-            eq(ident), eq("Sales definitions"), any(SemanticModelDefinition.class), eq(Map.of()));
+            eq(ident),
+            eq("Sales definitions"),
+            any(SemanticModelDefinition.class),
+            eq(Map.of()),
+            any());
   }
 
   @Test
@@ -456,7 +517,8 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
             eq(ident),
             eq("Sales definitions"),
             any(SemanticModelDefinition.class),
-            eq(Map.of("domain", "sales")));
+            eq(Map.of("domain", "sales")),
+            any());
     assertError(
         post(semanticModelPath(), request),
         Response.Status.NOT_FOUND,
@@ -470,7 +532,8 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
             eq(ident),
             eq("Sales definitions"),
             any(SemanticModelDefinition.class),
-            eq(Map.of("domain", "sales")));
+            eq(Map.of("domain", "sales")),
+            any());
     assertError(
         post(semanticModelPath(), request),
         Response.Status.BAD_REQUEST,
@@ -484,7 +547,8 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
             eq(ident),
             eq("Sales definitions"),
             any(SemanticModelDefinition.class),
-            eq(Map.of("domain", "sales")));
+            eq(Map.of("domain", "sales")),
+            any());
     assertError(
         post(semanticModelPath(), request),
         Response.Status.CONFLICT,
@@ -498,7 +562,8 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
             eq(ident),
             eq("Sales definitions"),
             any(SemanticModelDefinition.class),
-            eq(Map.of("domain", "sales")));
+            eq(Map.of("domain", "sales")),
+            any());
     assertError(
         post(semanticModelPath(), request),
         Response.Status.FORBIDDEN,
@@ -512,7 +577,8 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
             eq(ident),
             eq("Sales definitions"),
             any(SemanticModelDefinition.class),
-            eq(Map.of("domain", "sales")));
+            eq(Map.of("domain", "sales")),
+            any());
     ErrorResponse unavailable =
         assertError(
             post(semanticModelPath(), request),
@@ -545,7 +611,8 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
             eq(semanticModelIdentifier("sales")),
             eq("Sales definitions"),
             any(SemanticModelDefinition.class),
-            eq(Map.of("domain", "sales")));
+            eq(Map.of("domain", "sales")),
+            any());
 
     assertError(
         post(semanticModelPath(), request),
@@ -562,13 +629,13 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
     SemanticModelUpdatesRequest request =
         new SemanticModelUpdatesRequest(
             List.of(
-                new SemanticModelUpdateRequest.RenameSemanticModelRequest("sales_v2"),
                 new SemanticModelUpdateRequest.UpdateSemanticModelCommentRequest("Updated"),
                 new SemanticModelUpdateRequest.SetSemanticModelPropertyRequest("owner", "finance"),
                 new SemanticModelUpdateRequest.RemoveSemanticModelPropertyRequest("legacy"),
                 new SemanticModelUpdateRequest.ReplaceSemanticModelDefinitionRequest(
-                    SemanticModelDefinitionDTO.fromDefinition(replacement))));
-    when(dispatcher.alterSemanticModel(eq(ident), any(SemanticModelChange[].class)))
+                    SemanticModelDefinitionDTO.fromDefinition(replacement))),
+            1);
+    when(dispatcher.alterSemanticModel(eq(ident), any(), any(), any(SemanticModelChange[].class)))
         .thenReturn(semanticModel("sales_v2", "Updated"));
 
     Response response = put(semanticModelPath() + "/sales", request);
@@ -580,16 +647,58 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
 
     ArgumentCaptor<SemanticModelChange[]> changesCaptor =
         ArgumentCaptor.forClass(SemanticModelChange[].class);
-    verify(dispatcher).alterSemanticModel(eq(ident), changesCaptor.capture());
+    verify(dispatcher).alterSemanticModel(eq(ident), eq(1), any(), changesCaptor.capture());
     SemanticModelChange[] changes = changesCaptor.getValue();
-    Assertions.assertEquals(5, changes.length);
-    Assertions.assertInstanceOf(SemanticModelChange.RenameSemanticModel.class, changes[0]);
-    Assertions.assertInstanceOf(SemanticModelChange.UpdateComment.class, changes[1]);
-    Assertions.assertInstanceOf(SemanticModelChange.SetProperty.class, changes[2]);
-    Assertions.assertInstanceOf(SemanticModelChange.RemoveProperty.class, changes[3]);
-    Assertions.assertInstanceOf(SemanticModelChange.ReplaceDefinition.class, changes[4]);
+    Assertions.assertEquals(4, changes.length);
+    Assertions.assertInstanceOf(SemanticModelChange.UpdateComment.class, changes[0]);
+    Assertions.assertInstanceOf(SemanticModelChange.SetProperty.class, changes[1]);
+    Assertions.assertInstanceOf(SemanticModelChange.RemoveProperty.class, changes[2]);
+    Assertions.assertInstanceOf(SemanticModelChange.ReplaceDefinition.class, changes[3]);
     Assertions.assertEquals(
-        replacement, ((SemanticModelChange.ReplaceDefinition) changes[4]).getDefinition());
+        replacement, ((SemanticModelChange.ReplaceDefinition) changes[3]).getDefinition());
+  }
+
+  @Test
+  void testRenameWithTargetSchemaIsForwarded() {
+    when(dispatcher.alterSemanticModel(any(), any(), any(), any(SemanticModelChange[].class)))
+        .thenReturn(semanticModel("sales_v2", null));
+    SemanticModelUpdatesRequest request =
+        new SemanticModelUpdatesRequest(
+            List.of(
+                new SemanticModelUpdateRequest.RenameSemanticModelRequest("sales_v2", "curated")));
+
+    Assertions.assertEquals(
+        Response.Status.OK.getStatusCode(),
+        put(semanticModelPath() + "/sales", request).getStatus());
+
+    ArgumentCaptor<SemanticModelChange[]> changesCaptor =
+        ArgumentCaptor.forClass(SemanticModelChange[].class);
+    verify(dispatcher)
+        .alterSemanticModel(
+            eq(semanticModelIdentifier("sales")),
+            eq(null),
+            eq(SemanticModelSourceUpdate.preserve()),
+            changesCaptor.capture());
+    Assertions.assertArrayEquals(
+        new SemanticModelChange[] {SemanticModelChange.rename("sales_v2", "curated")},
+        changesCaptor.getValue());
+  }
+
+  @Test
+  void testMoveToMissingSchemaReturnsNotFound() {
+    doThrow(new NoSuchSchemaException("Schema curated does not exist"))
+        .when(dispatcher)
+        .alterSemanticModel(any(), any(), any(), any(SemanticModelChange[].class));
+    SemanticModelUpdatesRequest request =
+        new SemanticModelUpdatesRequest(
+            List.of(new SemanticModelUpdateRequest.RenameSemanticModelRequest("sales", "curated")));
+
+    assertError(
+        put(semanticModelPath() + "/sales", request),
+        Response.Status.NOT_FOUND,
+        ErrorConstants.NOT_FOUND_CODE,
+        NoSuchSchemaException.class.getSimpleName(),
+        "Schema curated does not exist");
   }
 
   @Test
@@ -601,7 +710,8 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
             List.of(
                 new SemanticModelUpdateRequest.UpdateSemanticModelCommentRequest("Updated"),
                 new SemanticModelUpdateRequest.ReplaceSemanticModelDefinitionRequest(
-                    invalidDefinition)));
+                    invalidDefinition)),
+            1);
 
     assertError(
         put(semanticModelPath() + "/sales", request),
@@ -610,6 +720,304 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
         IllegalArgumentException.class.getSimpleName(),
         "datasets[0] must not be null");
     verifyNoMoreInteractions(dispatcher);
+  }
+
+  @Test
+  void testMetadataOnlyAlterPreservesSourcesWithoutResolving() {
+    sourceAuthorizer = mock(GravitinoAuthorizer.class);
+    when(dispatcher.alterSemanticModel(any(), any(), any(), any(SemanticModelChange[].class)))
+        .thenReturn(semanticModel("renamed", "Updated"));
+    SemanticModelUpdatesRequest request =
+        new SemanticModelUpdatesRequest(
+            List.of(
+                new SemanticModelUpdateRequest.UpdateSemanticModelCommentRequest("Updated"),
+                new SemanticModelUpdateRequest.SetSemanticModelPropertyRequest("owner", "sales"),
+                new SemanticModelUpdateRequest.RemoveSemanticModelPropertyRequest("legacy")));
+
+    Assertions.assertEquals(
+        Response.Status.OK.getStatusCode(),
+        put(semanticModelPath() + "/sales", request).getStatus());
+    verify(dispatcher)
+        .alterSemanticModel(
+            eq(semanticModelIdentifier("sales")),
+            eq(null),
+            eq(SemanticModelSourceUpdate.preserve()),
+            any(SemanticModelChange[].class));
+    verifyNoInteractions(tables, views, sourceAuthorizer);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testReplacementRebindsUnchangedSources(boolean metricOnlyChange) {
+    SemanticModelDefinition original =
+        SemanticModelDefinition.builder()
+            .withDatasets(semanticModelDefinition().datasets())
+            .withMetrics(semanticModelDefinition().metrics())
+            .build();
+    when(dispatcher.createSemanticModel(any(), any(), any(), any(), any()))
+        .thenReturn(semanticModel("sales", null));
+    when(dispatcher.alterSemanticModel(any(), any(), any(), any(SemanticModelChange[].class)))
+        .thenReturn(semanticModel("sales", null));
+    Assertions.assertEquals(
+        Response.Status.OK.getStatusCode(), writeDefinition(false, original).getStatus());
+    verify(dispatcher)
+        .createSemanticModel(
+            any(),
+            any(),
+            eq(original),
+            any(),
+            eq(
+                SemanticModelSourceUpdate.replace(
+                    List.of(new SemanticModelSource("orders", EntityType.TABLE, 101L)))));
+
+    // The original table was renamed and another table now uses its previous name.
+    Table replacementTable = registeredTable(202L);
+    when(tables.loadTable(any())).thenReturn(replacementTable);
+    SemanticModelDefinition replacement = original;
+    if (metricOnlyChange) {
+      Metric metric =
+          Metric.builder()
+              .withName("order_total")
+              .withExpression(expression(Dialects.ANSI_SQL, "COUNT(orders.order_id)"))
+              .withDatatype(DataType.DECIMAL)
+              .build();
+      replacement =
+          SemanticModelDefinition.builder()
+              .withDatasets(original.datasets())
+              .withMetrics(new Metric[] {metric})
+              .build();
+    }
+
+    Assertions.assertEquals(
+        Response.Status.OK.getStatusCode(), writeDefinition(true, replacement).getStatus());
+    verify(dispatcher)
+        .alterSemanticModel(
+            any(),
+            eq(1),
+            eq(
+                SemanticModelSourceUpdate.replace(
+                    List.of(new SemanticModelSource("orders", EntityType.TABLE, 202L)))),
+            any(SemanticModelChange[].class));
+    verify(tables, times(2)).loadTable(NameIdentifier.of(metalake, catalog, schema, "orders"));
+  }
+
+  @Test
+  void testBatchReplacementUsesFinalDefinitionAssociations() {
+    when(dispatcher.alterSemanticModel(any(), any(), any(), any(SemanticModelChange[].class)))
+        .thenReturn(semanticModel("sales", null));
+    SemanticModelDefinition finalDefinition =
+        SemanticModelDefinition.builder()
+            .withDatasets(
+                new Dataset[] {
+                  Dataset.builder()
+                      .withName("Final.Alias")
+                      .withSource(NameIdentifier.of(catalog, schema, "orders"))
+                      .build()
+                })
+            .build();
+    SemanticModelUpdatesRequest request =
+        new SemanticModelUpdatesRequest(
+            List.of(
+                new SemanticModelUpdateRequest.ReplaceSemanticModelDefinitionRequest(
+                    SemanticModelDefinitionDTO.fromDefinition(semanticModelDefinition())),
+                new SemanticModelUpdateRequest.UpdateSemanticModelCommentRequest("Updated"),
+                new SemanticModelUpdateRequest.ReplaceSemanticModelDefinitionRequest(
+                    SemanticModelDefinitionDTO.fromDefinition(finalDefinition)),
+                new SemanticModelUpdateRequest.SetSemanticModelPropertyRequest("owner", "sales")),
+            1);
+
+    Assertions.assertEquals(
+        Response.Status.OK.getStatusCode(),
+        put(semanticModelPath() + "/sales", request).getStatus());
+    verify(dispatcher)
+        .alterSemanticModel(
+            any(),
+            eq(1),
+            eq(
+                SemanticModelSourceUpdate.replace(
+                    List.of(new SemanticModelSource("Final.Alias", EntityType.TABLE, 101L)))),
+            any(SemanticModelChange[].class));
+  }
+
+  @Test
+  void testRevisionEndpointsReturnSnapshotMetadata() {
+    NameIdentifier ident = semanticModelIdentifier("sales");
+    SemanticModel published = semanticModel("sales", "First save");
+    when(dispatcher.listSemanticModelRevisions(ident))
+        .thenReturn(new SemanticModelRevision[] {published});
+    when(dispatcher.loadSemanticModelRevision(
+            eq(ident), eq(SemanticModelRevisionSelector.LATEST), any()))
+        .thenReturn(published);
+    when(dispatcher.exportSemanticModel(eq(ident), any(), eq(OssieFormat.JSON), any()))
+        .thenReturn(new SemanticModelDispatcher.SemanticModelExport(EXPORTED_JSON, 1));
+
+    String path = semanticModelPath() + "/sales/revisions";
+    SemanticModelRevisionListResponse history =
+        target(path).request(VND_V1_JSON).get(SemanticModelRevisionListResponse.class);
+    Assertions.assertEquals(1, history.revisions().length);
+    Assertions.assertEquals("tester", history.revisions()[0].publishedBy());
+    Assertions.assertEquals(SemanticModel.Status.PUBLISHED, history.revisions()[0].status());
+    SemanticModelResponse latest =
+        target(path + "/latest").request(VND_V1_JSON).get(SemanticModelResponse.class);
+    Assertions.assertEquals(1, latest.getSemanticModel().revision());
+    Assertions.assertEquals(
+        EXPORTED_JSON.content(),
+        target(path + "/1/ossie").queryParam("format", "json").request().get(String.class));
+    assertError(
+        target(path + "/0").request(VND_V1_JSON).get(),
+        Response.Status.BAD_REQUEST,
+        ErrorConstants.ILLEGAL_ARGUMENTS_CODE,
+        IllegalArgumentException.class.getSimpleName(),
+        "Revision must be positive");
+  }
+
+  @Test
+  void testDraftsRequireModifyAuthorityOnRevisionEndpoints() throws IllegalAccessException {
+    NameIdentifier ident = semanticModelIdentifier("sales");
+    SemanticModel published = semanticModel("sales", "First save");
+    SemanticModel draft = semanticModel("sales", "Next draft", 2, SemanticModel.Status.DRAFT);
+    when(dispatcher.listSemanticModelRevisions(ident))
+        .thenReturn(new SemanticModelRevision[] {draft, published});
+    when(dispatcher.loadSemanticModelRevision(eq(ident), any(), any()))
+        .thenAnswer(
+            invocation -> {
+              Consumer<SemanticModelRevision> check = invocation.getArgument(2);
+              check.accept(draft);
+              return draft;
+            });
+    when(dispatcher.exportSemanticModel(eq(ident), any(), any(), any()))
+        .thenAnswer(
+            invocation -> {
+              Consumer<SemanticModelRevision> check = invocation.getArgument(3);
+              check.accept(draft);
+              return new SemanticModelDispatcher.SemanticModelExport(EXPORTED_YAML, 2);
+            });
+
+    SemanticModelOperations operations =
+        new SemanticModelOperations(
+            dispatcher,
+            new SemanticModelSourceValidator(
+                tables,
+                views,
+                () -> sourceAuthorizer,
+                ignored -> EnumSet.of(EntityType.TABLE, EntityType.VIEW)));
+    FieldUtils.writeField(operations, "httpRequest", mock(HttpServletRequest.class), true);
+    try (MockedStatic<MetadataAuthzHelper> helper = mockStatic(MetadataAuthzHelper.class)) {
+      helper
+          .when(
+              () ->
+                  MetadataAuthzHelper.checkAccess(
+                      ident,
+                      EntityType.SEMANTIC_MODEL,
+                      AuthorizationExpressionConstants
+                          .MODIFY_SEMANTIC_MODEL_AUTHORIZATION_EXPRESSION))
+          .thenReturn(false);
+      Response history = operations.listSemanticModelRevisions(metalake, catalog, schema, "sales");
+      Assertions.assertEquals(
+          1, ((SemanticModelRevisionListResponse) history.getEntity()).revisions().length);
+      JsonNode wireHistory = ObjectMapperProvider.objectMapper().valueToTree(history.getEntity());
+      Assertions.assertEquals(
+          "PUBLISHED", wireHistory.path("revisions").path(0).path("status").asText());
+      Response hidden =
+          operations.loadSemanticModelRevision(metalake, catalog, schema, "sales", "02");
+      Assertions.assertEquals(404, hidden.getStatus());
+      ErrorResponse hiddenError = (ErrorResponse) hidden.getEntity();
+      Assertions.assertNull(hiddenError.getStack());
+      Assertions.assertEquals(
+          NoSuchSemanticModelRevisionException.class.getSimpleName(), hiddenError.getType());
+      Assertions.assertTrue(hiddenError.getMessage().contains("Revision 2"));
+      Assertions.assertEquals(
+          404,
+          operations
+              .exportSemanticModelRevision(metalake, catalog, schema, "sales", "2", "yaml")
+              .getStatus());
+      when(dispatcher.listSemanticModelRevisions(ident))
+          .thenReturn(new SemanticModelRevision[] {draft});
+      Assertions.assertEquals(
+          404,
+          operations.listSemanticModelRevisions(metalake, catalog, schema, "sales").getStatus());
+
+      helper
+          .when(
+              () ->
+                  MetadataAuthzHelper.checkAccess(
+                      ident,
+                      EntityType.SEMANTIC_MODEL,
+                      AuthorizationExpressionConstants
+                          .MODIFY_SEMANTIC_MODEL_AUTHORIZATION_EXPRESSION))
+          .thenReturn(true);
+      Response loaded =
+          operations.loadSemanticModelRevision(metalake, catalog, schema, "sales", "latest");
+      Assertions.assertEquals(200, loaded.getStatus());
+      JsonNode wireSnapshot = ObjectMapperProvider.objectMapper().valueToTree(loaded.getEntity());
+      Assertions.assertEquals("DRAFT", wireSnapshot.path("semanticModel").path("status").asText());
+      Assertions.assertEquals(
+          200,
+          operations
+              .exportSemanticModelRevision(metalake, catalog, schema, "sales", "2", "yaml")
+              .getStatus());
+      Response draftHistory =
+          operations.listSemanticModelRevisions(metalake, catalog, schema, "sales");
+      Assertions.assertEquals(
+          2,
+          ((SemanticModelRevisionListResponse) draftHistory.getEntity()).revisions()[0].revision());
+      JsonNode wireDraftHistory =
+          ObjectMapperProvider.objectMapper().valueToTree(draftHistory.getEntity());
+      Assertions.assertEquals(
+          "DRAFT", wireDraftHistory.path("revisions").path(0).path("status").asText());
+    }
+  }
+
+  @Test
+  void testReplacementRequiresExpectedRevisionAndRejectsStaleValue() {
+    SemanticModelUpdateRequest update =
+        new SemanticModelUpdateRequest.ReplaceSemanticModelDefinitionRequest(
+            SemanticModelDefinitionDTO.fromDefinition(semanticModelDefinition()));
+    assertError(
+        put(semanticModelPath() + "/sales", new SemanticModelUpdatesRequest(List.of(update))),
+        Response.Status.BAD_REQUEST,
+        ErrorConstants.ILLEGAL_ARGUMENTS_CODE,
+        IllegalArgumentException.class.getSimpleName(),
+        "expectedRevision is required");
+    assertError(
+        put(semanticModelPath() + "/sales", new SemanticModelUpdatesRequest(List.of(update), 2)),
+        Response.Status.CONFLICT,
+        ErrorConstants.OPTIMISTIC_LOCK_CONFLICT_CODE,
+        OptimisticLockException.class.getSimpleName(),
+        "expected 2");
+    verifyNoInteractions(tables, views);
+    verifyNoModelWrites();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"1.9", "\"1\"", "2147483648", "true"})
+  void testExpectedRevisionRejectsInvalidJsonNumbers(String revision) {
+    String json =
+        """
+        {"expectedRevision": %s, "updates": [{"@type": "updateComment", "newComment": "edit"}]}
+        """
+            .formatted(revision);
+    try (Response response =
+        target(semanticModelPath() + "/sales").request(VND_V1_JSON).put(Entity.json(json))) {
+      Assertions.assertEquals(400, response.getStatus());
+    }
+    verifyNoInteractions(dispatcher);
+  }
+
+  @Test
+  void testRenameMustBeTheOnlyChange() {
+    SemanticModelUpdatesRequest request =
+        new SemanticModelUpdatesRequest(
+            List.of(
+                new SemanticModelUpdateRequest.RenameSemanticModelRequest("renamed"),
+                new SemanticModelUpdateRequest.UpdateSemanticModelCommentRequest("Updated")));
+    assertError(
+        put(semanticModelPath() + "/sales", request),
+        Response.Status.BAD_REQUEST,
+        ErrorConstants.ILLEGAL_ARGUMENTS_CODE,
+        IllegalArgumentException.class.getSimpleName(),
+        "Rename must be the only");
+    verifyNoModelWrites();
   }
 
   @Test
@@ -632,7 +1040,7 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
 
     doThrow(new NoSuchSemanticModelException("sales does not exist"))
         .when(dispatcher)
-        .alterSemanticModel(eq(ident), any(SemanticModelChange[].class));
+        .alterSemanticModel(eq(ident), any(), any(), any(SemanticModelChange[].class));
     assertError(
         put(semanticModelPath() + "/sales", request),
         Response.Status.NOT_FOUND,
@@ -642,7 +1050,7 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
 
     doThrow(new OptimisticLockException("sales changed in this transaction"))
         .when(dispatcher)
-        .alterSemanticModel(eq(ident), any(SemanticModelChange[].class));
+        .alterSemanticModel(eq(ident), any(), any(), any(SemanticModelChange[].class));
     assertError(
         put(semanticModelPath() + "/sales", request),
         Response.Status.CONFLICT,
@@ -683,7 +1091,7 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
         ErrorConstants.ILLEGAL_ARGUMENTS_CODE,
         IllegalSemanticModelException.class.getSimpleName(),
         "does not exist");
-    verifyNoInteractions(dispatcher);
+    verifyNoModelWrites();
   }
 
   @ParameterizedTest
@@ -704,7 +1112,8 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
         ErrorConstants.ILLEGAL_ARGUMENTS_CODE,
         IllegalSemanticModelException.class.getSimpleName(),
         "does not exist");
-    verifyNoInteractions(dispatcher, views);
+    verifyNoModelWrites();
+    verifyNoInteractions(views);
   }
 
   @ParameterizedTest
@@ -759,22 +1168,95 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
           "does not exist");
     }
     verify(tables).loadTable(NameIdentifier.of(metalake, catalog, schema, "orders"));
-    verifyNoInteractions(views, dispatcher);
+    verifyNoModelWrites();
+    verifyNoInteractions(views);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "create,false",
+    "replace,false",
+    "import,false",
+    "create,true",
+    "replace,true",
+    "import,true"
+  })
+  void testSourceInCatalogWithoutTablesOrViews(String operation, boolean tableOnlyReader) {
+    if (tableOnlyReader) {
+      sourceAuthorizer = mock(GravitinoAuthorizer.class);
+      when(sourceAuthorizer.authorize(any(), any(), any(), any(), any()))
+          .thenAnswer(
+              invocation -> {
+                Privilege.Name privilege = invocation.getArgument(3);
+                return privilege == Privilege.Name.USE_CATALOG
+                    || privilege == Privilege.Name.USE_SCHEMA
+                    || privilege == Privilege.Name.SELECT_TABLE;
+              });
+    }
+    tablesSupported = false;
+    viewsSupported = false;
+    when(tables.loadTable(any()))
+        .thenThrow(new UnsupportedOperationException("Catalog does not support table operations"));
+    Response response =
+        operation.equals("import")
+            ? postDocument(
+                semanticModelPath() + "/ossie",
+                "version: 0.2.0.dev0\nname: sales\ndatasets:\n  - name: orders\n    source: "
+                    + catalog
+                    + "."
+                    + schema
+                    + ".orders\n",
+                "application/yaml")
+            : writeDefinition(operation.equals("replace"), semanticModelDefinition());
+    assertError(
+        response,
+        Response.Status.BAD_REQUEST,
+        ErrorConstants.ILLEGAL_ARGUMENTS_CODE,
+        IllegalSemanticModelException.class.getSimpleName(),
+        "does not exist");
+    verifyNoInteractions(tables, views);
+    verifyNoModelWrites();
   }
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void testMissingColumnWithAuthorizationDisabled(boolean replaceDefinition) {
-    Table table = mock(Table.class);
+  void testMissingModelBeforeSourceValidation(boolean unavailableSource) {
+    when(dispatcher.loadSemanticModelRevision(
+            eq(semanticModelIdentifier("sales")), eq(SemanticModelRevisionSelector.LATEST), any()))
+        .thenThrow(new NoSuchSemanticModelException("sales does not exist"));
+    when(tables.loadTable(any()))
+        .thenThrow(
+            unavailableSource
+                ? new ConnectionFailedException("offline")
+                : new NoSuchTableException("missing"));
+    when(views.loadView(any())).thenThrow(new NoSuchViewException("missing"));
+    assertError(
+        writeDefinition(true, semanticModelDefinition()),
+        Response.Status.NOT_FOUND,
+        ErrorConstants.NOT_FOUND_CODE,
+        NoSuchSemanticModelException.class.getSimpleName(),
+        "sales does not exist");
+    verifyNoInteractions(tables, views);
+    verifyNoModelWrites();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testSourceColumnMetadataIsNotConsulted(boolean replaceDefinition) {
+    // Keys and relationship columns resolve to declared dataset fields, so source column
+    // metadata is never read during source validation.
+    Table table = registeredTable();
     when(table.columns()).thenReturn(new Column[0]);
     when(tables.loadTable(any())).thenReturn(table);
-    assertError(
-        writeDefinition(replaceDefinition, semanticModelDefinition()),
-        Response.Status.BAD_REQUEST,
-        ErrorConstants.ILLEGAL_ARGUMENTS_CODE,
-        IllegalSemanticModelException.class.getSimpleName(),
-        "order_id");
-    verifyNoInteractions(dispatcher);
+    when(dispatcher.createSemanticModel(any(), any(), any(), any(), any()))
+        .thenReturn(semanticModel("sales", null));
+    when(dispatcher.alterSemanticModel(any(), any(), any(), any(SemanticModelChange[].class)))
+        .thenReturn(semanticModel("sales", null));
+    Assertions.assertEquals(
+        Response.Status.OK.getStatusCode(),
+        writeDefinition(replaceDefinition, semanticModelDefinition()).getStatus());
+    verify(table, never()).columns();
+    verifyNoInteractions(views);
   }
 
   @ParameterizedTest
@@ -787,7 +1269,8 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
         ErrorConstants.FORBIDDEN_CODE,
         ForbiddenException.class.getSimpleName(),
         "Not authorized");
-    verifyNoInteractions(tables, views, dispatcher);
+    verifyNoModelWrites();
+    verifyNoInteractions(tables, views);
   }
 
   @ParameterizedTest
@@ -800,7 +1283,8 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
         ErrorConstants.CONNECTION_FAILED_CODE,
         ConnectionFailedException.class.getSimpleName(),
         "source unavailable");
-    verifyNoInteractions(views, dispatcher);
+    verifyNoModelWrites();
+    verifyNoInteractions(views);
   }
 
   @ParameterizedTest
@@ -830,9 +1314,9 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
       when(tables.loadTable(fullSource)).thenThrow(new NoSuchTableException("missing table"));
       when(views.loadView(fullSource)).thenThrow(new NoSuchViewException("missing view"));
     }
-    when(dispatcher.createSemanticModel(any(), any(), any(), any()))
+    when(dispatcher.createSemanticModel(any(), any(), any(), any(), any()))
         .thenReturn(semanticModel("sales", null));
-    when(dispatcher.alterSemanticModel(any(), any(SemanticModelChange[].class)))
+    when(dispatcher.alterSemanticModel(any(), any(), any(), any(SemanticModelChange[].class)))
         .thenReturn(semanticModel("sales", null));
     Response response = writeDefinition(replaceDefinition, definition);
     if (segment == 0) {
@@ -840,18 +1324,20 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
           response,
           Response.Status.BAD_REQUEST,
           ErrorConstants.ILLEGAL_ARGUMENTS_CODE,
-          IllegalArgumentException.class.getSimpleName(),
+          IllegalMetadataObjectException.class.getSimpleName(),
           "Metadata object full name cannot be blank");
-      verifyNoInteractions(tables, views, dispatcher);
+      verifyNoModelWrites();
+      verifyNoInteractions(tables, views);
       return;
     }
     if (sourceExists) {
       // Characterize existing behavior: resolvable names are not rejected solely for whitespace.
       Assertions.assertEquals(Response.Status.OK.getStatusCode(), response.getStatus());
       if (replaceDefinition) {
-        verify(dispatcher).alterSemanticModel(any(), any(SemanticModelChange[].class));
+        verify(dispatcher)
+            .alterSemanticModel(any(), any(), any(), any(SemanticModelChange[].class));
       } else {
-        verify(dispatcher).createSemanticModel(any(), any(), eq(definition), any());
+        verify(dispatcher).createSemanticModel(any(), any(), eq(definition), any(), any());
       }
       verifyNoInteractions(views);
     } else {
@@ -862,7 +1348,7 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
           IllegalSemanticModelException.class.getSimpleName(),
           "does not exist");
       verify(views).loadView(fullSource);
-      verifyNoInteractions(dispatcher);
+      verifyNoModelWrites();
     }
     verify(tables).loadTable(fullSource);
   }
@@ -885,6 +1371,13 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
                                                         segment, replace, authorized, exists)))));
   }
 
+  private void verifyNoModelWrites() {
+    verify(dispatcher, never()).createSemanticModel(any(), any(), any(), any(), any());
+    verify(dispatcher, never()).importSemanticModel(any(), any(), any(), any(), any());
+    verify(dispatcher, never())
+        .alterSemanticModel(any(), any(), any(), any(SemanticModelChange[].class));
+  }
+
   private Response writeDefinition(boolean replaceDefinition, SemanticModelDefinition definition) {
     return replaceDefinition
         ? put(
@@ -892,7 +1385,8 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
             new SemanticModelUpdatesRequest(
                 List.of(
                     new SemanticModelUpdateRequest.ReplaceSemanticModelDefinitionRequest(
-                        SemanticModelDefinitionDTO.fromDefinition(definition)))))
+                        SemanticModelDefinitionDTO.fromDefinition(definition))),
+                1))
         : post(semanticModelPath(), createRequest("sales", null, definition));
   }
 
@@ -901,17 +1395,19 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
   void testImportOssieYamlAndJsonDocuments(String jsonMediaType) {
     NameIdentifier salesIdent = semanticModelIdentifier("sales");
     NameIdentifier inventoryIdent = semanticModelIdentifier("inventory");
-    when(dispatcher.createSemanticModel(
+    when(dispatcher.importSemanticModel(
             eq(salesIdent),
             eq("Sales definitions"),
             any(SemanticModelDefinition.class),
-            eq(Map.of("domain", "sales", PROPERTY_OSSIE_VERSION, DEFAULT_VERSION))))
+            eq(Map.of("domain", "sales", PROPERTY_OSSIE_VERSION, DEFAULT_VERSION)),
+            any()))
         .thenReturn(semanticModel("sales", "Sales definitions"));
-    when(dispatcher.createSemanticModel(
+    when(dispatcher.importSemanticModel(
             eq(inventoryIdent),
             eq(null),
             any(SemanticModelDefinition.class),
-            eq(Map.of(PROPERTY_OSSIE_VERSION, "future-version"))))
+            eq(Map.of(PROPERTY_OSSIE_VERSION, "future-version")),
+            any()))
         .thenReturn(semanticModel("inventory", null));
 
     String yaml =
@@ -965,11 +1461,14 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
     ArgumentCaptor<SemanticModelDefinition> definitionCaptor =
         ArgumentCaptor.forClass(SemanticModelDefinition.class);
     verify(dispatcher)
-        .createSemanticModel(
+        .importSemanticModel(
             eq(salesIdent),
             eq("Sales definitions"),
             definitionCaptor.capture(),
-            eq(Map.of("domain", "sales", PROPERTY_OSSIE_VERSION, DEFAULT_VERSION)));
+            eq(Map.of("domain", "sales", PROPERTY_OSSIE_VERSION, DEFAULT_VERSION)),
+            eq(
+                SemanticModelSourceUpdate.replace(
+                    List.of(new SemanticModelSource("orders", EntityType.TABLE, 101L)))));
     Assertions.assertEquals(
         NameIdentifier.of(catalog, schema, "orders"),
         definitionCaptor.getValue().datasets()[0].source());
@@ -977,11 +1476,16 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
         Dialects.ANSI_SQL,
         definitionCaptor.getValue().datasets()[0].fields()[0].expression().dialects()[0].dialect());
     verify(dispatcher)
-        .createSemanticModel(
+        .importSemanticModel(
             eq(inventoryIdent),
             eq(null),
             any(SemanticModelDefinition.class),
-            eq(Map.of(PROPERTY_OSSIE_VERSION, "future-version")));
+            eq(Map.of(PROPERTY_OSSIE_VERSION, "future-version")),
+            eq(
+                SemanticModelSourceUpdate.replace(
+                    List.of(new SemanticModelSource("orders", EntityType.TABLE, 101L)))));
+    verify(dispatcher).importOssieDocument(eq(namespace), eq(OssieDocument.yaml(yaml)), any());
+    verify(dispatcher).importOssieDocument(eq(namespace), eq(OssieDocument.json(json)), any());
     verifyNoMoreInteractions(dispatcher);
   }
 
@@ -989,11 +1493,12 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
   @ValueSource(strings = {"text/yaml", "application/x-yaml"})
   void testImportOssieYamlMediaTypeAliases(String mediaType) {
     NameIdentifier ident = semanticModelIdentifier("marketing");
-    when(dispatcher.createSemanticModel(
+    when(dispatcher.importSemanticModel(
             eq(ident),
             eq(null),
             any(SemanticModelDefinition.class),
-            eq(Map.of(PROPERTY_OSSIE_VERSION, DEFAULT_VERSION))))
+            eq(Map.of(PROPERTY_OSSIE_VERSION, DEFAULT_VERSION)),
+            any()))
         .thenReturn(semanticModel("marketing", null));
 
     String yaml =
@@ -1012,11 +1517,13 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
     body.validate();
     Assertions.assertEquals("marketing", body.getSemanticModel().name());
     verify(dispatcher)
-        .createSemanticModel(
+        .importSemanticModel(
             eq(ident),
             eq(null),
             any(SemanticModelDefinition.class),
-            eq(Map.of(PROPERTY_OSSIE_VERSION, DEFAULT_VERSION)));
+            eq(Map.of(PROPERTY_OSSIE_VERSION, DEFAULT_VERSION)),
+            any());
+    verify(dispatcher).importOssieDocument(eq(namespace), eq(OssieDocument.yaml(yaml)), any());
     verifyNoMoreInteractions(dispatcher);
   }
 
@@ -1024,11 +1531,12 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
   void testImportOssieDocumentWithoutContentTypeDefaultsToYaml()
       throws IOException, InterruptedException {
     NameIdentifier ident = semanticModelIdentifier("marketing");
-    when(dispatcher.createSemanticModel(
+    when(dispatcher.importSemanticModel(
             eq(ident),
             eq(null),
             any(SemanticModelDefinition.class),
-            eq(Map.of(PROPERTY_OSSIE_VERSION, DEFAULT_VERSION))))
+            eq(Map.of(PROPERTY_OSSIE_VERSION, DEFAULT_VERSION)),
+            any()))
         .thenReturn(semanticModel("marketing", null));
 
     String yaml =
@@ -1057,21 +1565,26 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
         JsonUtils.objectMapper().readValue(response.body(), SemanticModelResponse.class);
     body.validate();
     Assertions.assertEquals("marketing", body.getSemanticModel().name());
-    verify(dispatcher).importOssieDocument(namespace, OssieDocument.yaml(yaml));
     verify(dispatcher)
-        .createSemanticModel(
+        .importSemanticModel(
             eq(ident),
             eq(null),
             any(SemanticModelDefinition.class),
-            eq(Map.of(PROPERTY_OSSIE_VERSION, DEFAULT_VERSION)));
+            eq(Map.of(PROPERTY_OSSIE_VERSION, DEFAULT_VERSION)),
+            any());
+    verify(dispatcher).importOssieDocument(eq(namespace), eq(OssieDocument.yaml(yaml)), any());
     verifyNoMoreInteractions(dispatcher);
   }
 
   @Test
-  void testExportOssieYamlAndJsonDocuments() throws Exception {
+  void testExportOssieYamlAndJsonDocuments() {
     NameIdentifier ident = semanticModelIdentifier("sales");
-    when(dispatcher.loadSemanticModel(ident))
-        .thenReturn(semanticModel("sales", "Sales definitions"));
+    when(dispatcher.exportSemanticModel(
+            eq(ident), eq(SemanticModelRevisionSelector.ACTIVE), eq(OssieFormat.YAML), any()))
+        .thenReturn(new SemanticModelDispatcher.SemanticModelExport(EXPORTED_YAML, 1));
+    when(dispatcher.exportSemanticModel(
+            eq(ident), eq(SemanticModelRevisionSelector.ACTIVE), eq(OssieFormat.JSON), any()))
+        .thenReturn(new SemanticModelDispatcher.SemanticModelExport(EXPORTED_JSON, 1));
 
     Response yamlResponse = getOssie(semanticModelPath() + "/sales/ossie");
 
@@ -1080,11 +1593,7 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
     Assertions.assertEquals(
         "attachment; filename=\"sales.ossie.yaml\"",
         yamlResponse.getHeaderString("Content-Disposition"));
-    String yaml = yamlResponse.readEntity(String.class);
-    Assertions.assertTrue(yaml.contains("version:"));
-    Assertions.assertTrue(yaml.contains("name:"));
-    Assertions.assertFalse(yaml.contains("semantic_model:"));
-    Assertions.assertFalse(yaml.contains("definition:"));
+    Assertions.assertEquals(EXPORTED_YAML.content(), yamlResponse.readEntity(String.class));
 
     Response jsonResponse =
         target(semanticModelPath() + "/sales/ossie")
@@ -1097,17 +1606,13 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
     Assertions.assertEquals(
         "attachment; filename=\"sales.ossie.json\"",
         jsonResponse.getHeaderString("Content-Disposition"));
-    JsonNode json = JSON_MAPPER.readTree(jsonResponse.readEntity(String.class));
-    Assertions.assertEquals("0.2.0.dev0", json.path("version").textValue());
-    Assertions.assertEquals("sales", json.path("name").textValue());
-    Assertions.assertEquals(
-        "semantic_model_catalog.semantic_model_schema.orders",
-        json.at("/datasets/0/source").textValue());
-    Assertions.assertFalse(json.has("semantic_model"));
-    Assertions.assertFalse(json.has("definition"));
-    verify(dispatcher).exportOssieDocument(ident, OssieFormat.YAML);
-    verify(dispatcher).exportOssieDocument(ident, OssieFormat.JSON);
-    verify(dispatcher, times(2)).loadSemanticModel(ident);
+    Assertions.assertEquals(EXPORTED_JSON.content(), jsonResponse.readEntity(String.class));
+    verify(dispatcher)
+        .exportSemanticModel(
+            eq(ident), eq(SemanticModelRevisionSelector.ACTIVE), eq(OssieFormat.YAML), any());
+    verify(dispatcher)
+        .exportSemanticModel(
+            eq(ident), eq(SemanticModelRevisionSelector.ACTIVE), eq(OssieFormat.JSON), any());
     verifyNoMoreInteractions(dispatcher);
   }
 
@@ -1134,6 +1639,8 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
         ErrorConstants.ILLEGAL_ARGUMENTS_CODE,
         IllegalArgumentException.class.getSimpleName(),
         "expected yaml or json");
+    verify(dispatcher)
+        .importOssieDocument(eq(namespace), eq(OssieDocument.yaml(querySource)), any());
     verifyNoMoreInteractions(dispatcher);
   }
 
@@ -1163,6 +1670,7 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
         ErrorConstants.ILLEGAL_ARGUMENTS_CODE,
         IllegalSemanticModelException.class.getSimpleName(),
         "Cannot parse Apache Ossie JSON");
+    verify(dispatcher).importOssieDocument(eq(namespace), eq(OssieDocument.json(yaml)), any());
     verifyNoMoreInteractions(dispatcher);
   }
 
@@ -1177,32 +1685,133 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
   }
 
   @Test
-  void testOssieImportPropagatesCreateErrors() {
+  void testOssieImportPropagatesDispatcherErrors() {
     String yaml =
         "version: 0.2.0.dev0\nname: sales\ndatasets:\n"
             + "  - name: orders\n    source: sales.mart.orders\n";
     doThrow(new SemanticModelAlreadyExistsException("sales already exists"))
         .when(dispatcher)
-        .createSemanticModel(eq(semanticModelIdentifier("sales")), eq(null), any(), any());
+        .importSemanticModel(eq(semanticModelIdentifier("sales")), eq(null), any(), any(), any());
     assertError(
         postDocument(semanticModelPath() + "/ossie", yaml, "application/yaml"),
         Response.Status.CONFLICT,
         ErrorConstants.ALREADY_EXISTS_CODE,
         SemanticModelAlreadyExistsException.class.getSimpleName(),
         "sales already exists");
+    verify(dispatcher).importOssieDocument(eq(namespace), eq(OssieDocument.yaml(yaml)), any());
+    verify(dispatcher)
+        .importSemanticModel(eq(semanticModelIdentifier("sales")), eq(null), any(), any(), any());
+    verifyNoMoreInteractions(dispatcher);
   }
 
   @Test
-  void testOssieExportPropagatesLoadErrors() {
+  void testOssieExportPropagatesDispatcherErrors() {
     doThrow(new NoSuchSemanticModelException("sales does not exist"))
         .when(dispatcher)
-        .loadSemanticModel(semanticModelIdentifier("sales"));
+        .exportSemanticModel(
+            eq(semanticModelIdentifier("sales")),
+            eq(SemanticModelRevisionSelector.ACTIVE),
+            eq(OssieFormat.YAML),
+            any());
     assertError(
         getOssie(semanticModelPath() + "/sales/ossie"),
         Response.Status.NOT_FOUND,
         ErrorConstants.NOT_FOUND_CODE,
         NoSuchSemanticModelException.class.getSimpleName(),
         "sales does not exist");
+    verify(dispatcher)
+        .exportSemanticModel(
+            eq(semanticModelIdentifier("sales")),
+            eq(SemanticModelRevisionSelector.ACTIVE),
+            eq(OssieFormat.YAML),
+            any());
+    verifyNoMoreInteractions(dispatcher);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "success,200",
+    "missing,400",
+    "denied,403",
+    "connection,502",
+    "unsupported,400",
+    "invalid,400"
+  })
+  void testImportEmitsDedicatedEventsAcrossSourceValidation(String scenario, int status) {
+    NameIdentifier source = NameIdentifier.of(metalake, catalog, schema, "orders");
+    if (scenario.equals("missing")) {
+      when(tables.loadTable(source)).thenThrow(new NoSuchTableException("missing table"));
+      when(views.loadView(source)).thenThrow(new NoSuchViewException("missing view"));
+    } else if (scenario.equals("denied")) {
+      sourceAuthorizer = mock(GravitinoAuthorizer.class);
+    } else if (scenario.equals("connection")) {
+      when(tables.loadTable(source)).thenThrow(new ConnectionFailedException("connection failed"));
+    } else if (scenario.equals("unsupported")) {
+      tablesSupported = false;
+      viewsSupported = false;
+    }
+    when(dispatcher.importSemanticModel(any(), any(), any(), any(), any()))
+        .thenReturn(semanticModel("sales", null));
+    String document =
+        scenario.equals("invalid")
+            ? "invalid: ["
+            : "version: 0.2.0.dev0\nname: sales\ndatasets:\n  - name: orders\n    source: "
+                + catalog
+                + "."
+                + schema
+                + ".orders\n";
+    try (Response response =
+        postDocument(semanticModelPath() + "/ossie", document, "application/yaml")) {
+      Assertions.assertEquals(status, response.getStatus());
+    }
+    ArgumentCaptor<BaseEvent> events = ArgumentCaptor.forClass(BaseEvent.class);
+    verify(eventBus, times(2)).dispatchEvent(events.capture());
+    Assertions.assertInstanceOf(ImportSemanticModelPreEvent.class, events.getAllValues().get(0));
+    if (status == 200) {
+      Assertions.assertInstanceOf(ImportSemanticModelEvent.class, events.getAllValues().get(1));
+      verify(dispatcher).importSemanticModel(any(), any(), any(), any(), any());
+    } else {
+      Assertions.assertInstanceOf(
+          ImportSemanticModelFailureEvent.class, events.getAllValues().get(1));
+      verifyNoModelWrites();
+    }
+    if (List.of("denied", "unsupported", "invalid").contains(scenario)) {
+      verifyNoInteractions(tables, views);
+    } else {
+      verify(tables).loadTable(source);
+    }
+    verify(dispatcher).importOssieDocument(eq(namespace), eq(OssieDocument.yaml(document)), any());
+    verifyNoMoreInteractions(dispatcher);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testExportEmitsDedicatedEventsWithoutSourceLookup(boolean missing) {
+    NameIdentifier ident = semanticModelIdentifier("sales");
+    if (missing) {
+      when(dispatcher.exportSemanticModel(
+              eq(ident), eq(SemanticModelRevisionSelector.ACTIVE), eq(OssieFormat.YAML), any()))
+          .thenThrow(new NoSuchSemanticModelException("missing model"));
+    } else {
+      when(dispatcher.exportSemanticModel(
+              eq(ident), eq(SemanticModelRevisionSelector.ACTIVE), eq(OssieFormat.YAML), any()))
+          .thenReturn(new SemanticModelDispatcher.SemanticModelExport(EXPORTED_YAML, 1));
+    }
+    try (Response response = getOssie(semanticModelPath() + "/sales/ossie")) {
+      Assertions.assertEquals(missing ? 404 : 200, response.getStatus());
+    }
+    ArgumentCaptor<BaseEvent> events = ArgumentCaptor.forClass(BaseEvent.class);
+    verify(eventBus, times(2)).dispatchEvent(events.capture());
+    Assertions.assertInstanceOf(ExportSemanticModelPreEvent.class, events.getAllValues().get(0));
+    Assertions.assertEquals(
+        missing ? ExportSemanticModelFailureEvent.class : ExportSemanticModelEvent.class,
+        events.getAllValues().get(1).getClass());
+    verifyNoInteractions(tables, views);
+    verifyNoModelWrites();
+    verify(dispatcher)
+        .exportSemanticModel(
+            eq(ident), eq(SemanticModelRevisionSelector.ACTIVE), eq(OssieFormat.YAML), any());
+    verifyNoMoreInteractions(dispatcher);
   }
 
   private SemanticModelCreateRequest createRequest(
@@ -1215,8 +1824,14 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
   }
 
   private SemanticModel semanticModel(String name, String comment) {
+    return semanticModel(name, comment, 1, SemanticModel.Status.PUBLISHED);
+  }
+
+  private SemanticModel semanticModel(
+      String name, String comment, int revision, SemanticModel.Status status) {
     return SemanticModelEntity.builder()
         .withId(1L)
+        .withRevision(revision, status, null, null)
         .withName(name)
         .withNamespace(namespace)
         .withComment(comment)
@@ -1343,5 +1958,17 @@ public class TestSemanticModelOperations extends BaseOperationsTest {
     Assertions.assertEquals(expectedType, error.getType());
     Assertions.assertTrue(error.getMessage().contains(expectedMessageFragment));
     return error;
+  }
+
+  private static Table registeredTable() {
+    return registeredTable(101L);
+  }
+
+  private static Table registeredTable(long sourceId) {
+    EntityCombinedTable table = mock(EntityCombinedTable.class);
+    TableEntity entity = mock(TableEntity.class);
+    when(entity.id()).thenReturn(sourceId);
+    when(table.tableFromGravitino()).thenReturn(entity);
+    return table;
   }
 }
